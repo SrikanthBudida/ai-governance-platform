@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI Governance & Access Management</title>
+  <link rel="stylesheet" href="/static/ops-ui.css" />
+  <script src="/static/ops-ui.js"></script>
+  <script src="/static/chart.umd.js"></script>
+</head>
+<body>
+<header class="top">
+  <h1>🧠 AI Governance <span class="tag">ACCESS &amp; SHADOW AI</span></h1>
+  <nav>
+    <label class="btn">⬆ Ingest proxy log<input id="upload" type="file" accept=".csv" hidden /></label>
+    <a class="btn" href="/api/export/blocklist.txt" target="_blank">⬇ Blocklist</a>
+    <a class="btn" href="/docs" target="_blank">API</a>
+    <button class="btn" onclick="ops.toggleTheme()" aria-label="Toggle theme">☀︎/☾ Theme</button>
+  </nav>
+</header>
+<main>
+  <section class="kpis" id="kpis"></section>
+
+  <div class="grid two">
+    <div class="card"><h2>AI activity per day</h2><div class="chart"><canvas id="daily"></canvas></div></div>
+    <div class="card">
+      <h2>Policy check</h2>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <input id="cu" value="demo.user10" placeholder="username" style="flex:1;min-width:120px" />
+        <input id="cd" value="api.githubcopilot.com" placeholder="domain" style="flex:2;min-width:160px" />
+        <button class="btn primary" onclick="check()">Check</button>
+      </div>
+      <div id="cres" style="margin-top:14px"></div>
+      <h2 style="margin-top:18px">By group</h2>
+      <div id="groups"></div>
+    </div>
+  </div>
+
+  <div class="grid half" style="margin-top:14px">
+    <div class="card"><h2>Shadow AI watchlist</h2><div class="scroll" id="shadow"></div></div>
+    <div class="card"><h2>AI tool catalog</h2><div class="scroll" id="tools"></div></div>
+  </div>
+
+  <div class="grid half" style="margin-top:14px">
+    <div class="card"><h2>Security events
+      <select id="etype"><option value="">All</option><option value="policy_violation">Policy violations</option><option value="large_upload">Large uploads</option><option value="shadow_ai">Shadow AI</option><option value="unknown_ai">Unknown AI</option><option value="usage">Sanctioned usage</option></select></h2>
+      <div class="scroll" id="events"></div></div>
+    <div class="card"><h2>Users</h2><div class="scroll" id="users"></div></div>
+  </div>
+</main>
+<footer>Demo data only · Self-hosted · Works with any proxy / DNS log exported as CSV</footer>
+
+<script>
+let chart;
+const kb = (b) => (b >= 1e6 ? (b / 1e6).toFixed(1) + " MB" : Math.round(b / 1e3) + " KB");
+const typeLabel = { usage: "approved", shadow_ai: "review", unknown_ai: "unknown", policy_violation: "blocked", large_upload: "high" };
+
+async function load() {
+  const [d, tools, shadow, users] = await Promise.all([ops.api("/api/dashboard"), ops.api("/api/tools"), ops.api("/api/shadow-ai"), ops.api("/api/users")]);
+  const e = d.events_by_type;
+  document.getElementById("kpis").innerHTML = [
+    ["Catalogued AI tools", tools.length, `${d.tools.approved || 0} approved · ${d.tools.blocked || 0} blocked · ${d.tools.review || 0} in review`, ""],
+    ["Users using AI", `${d.ai_users}/${d.users_total}`, "in the log period", ""],
+    ["Sanctioned usage", (e.usage || 0).toLocaleString(), "approved tools", "good"],
+    ["Shadow AI", ((e.shadow_ai || 0) + (e.unknown_ai || 0)).toLocaleString(), `${e.unknown_ai || 0} on unknown tools`, "warn"],
+    ["Policy violations", (e.policy_violation || 0).toLocaleString(), "blocked tools used", "alert"],
+    ["Large uploads", e.large_upload || 0, "> 1 MB sent to AI", e.large_upload ? "alert" : "good"],
+  ].map(([l, v, s, c]) => `<div class="kpi ${c}"><div class="label">${l}</div><div class="value">${v}</div><div class="sub">${s}</div></div>`).join("");
+
+  const c = ops.chartColors();
+  Chart.defaults.color = c.fg; Chart.defaults.borderColor = c.grid;
+  if (chart) chart.destroy();
+  chart = new Chart(document.getElementById("daily"), { type: "bar",
+    data: { labels: d.daily.map((r) => r.day.slice(5)), datasets: [
+      { label: "Sanctioned", data: d.daily.map((r) => r.sanctioned), backgroundColor: "#16a34a", stack: "s", borderRadius: 2 },
+      { label: "Shadow AI", data: d.daily.map((r) => r.shadow), backgroundColor: "#d97706", stack: "s", borderRadius: 2 },
+      { label: "Violations", data: d.daily.map((r) => r.violations), backgroundColor: "#dc2626", stack: "s", borderRadius: 2 } ] },
+    options: { maintainAspectRatio: false, plugins: { legend: { position: "bottom", labels: { boxWidth: 10 } } }, scales: { x: { stacked: true }, y: { stacked: true } } } });
+
+  ops.table(document.getElementById("groups"), [
+    { label: "Group", key: "group" },
+    { label: "Sanctioned", key: "sanctioned" },
+    { label: "Shadow", render: (r) => `<span style="color:var(--warn)">${r.shadow}</span>` },
+    { label: "Violations", render: (r) => `<b style="color:var(--crit)">${r.violations}</b>` },
+  ], d.by_group);
+
+  ops.table(document.getElementById("shadow"), [
+    { label: "Tool / domain", render: (r) => `<b>${ops.esc(r.tool)}</b><div class="muted mono">${ops.esc(r.domain)}</div>` },
+    { label: "Policy", render: (r) => ops.pill(r.policy_status) + (r.large_uploads ? `<div class="muted" style="font-size:11px">${r.large_uploads} large upload(s)</div>` : "") },
+    { label: "Users", key: "users" },
+    { label: "Events", key: "events" },
+    { label: "Data sent", render: (r) => kb(r.bytes_out) },
+  ], shadow, "No shadow AI detected");
+
+  ops.table(document.getElementById("tools"), [
+    { label: "Tool", render: (r) => `<b>${ops.esc(r.name)}</b><div class="muted">${ops.esc(r.vendor)} · ${ops.esc(r.category)}</div>` },
+    { label: "Risk", render: (r) => ops.pill(r.risk) },
+    { label: "Users", key: "users" },
+    { label: "Policy", render: (r) => `<select onchange="setTool(${r.id}, this.value)">${["approved", "review", "blocked"].map((s) => `<option ${s === r.status ? "selected" : ""}>${s}</option>`).join("")}</select>` +
+        Object.entries(r.group_overrides).map(([g, s]) => `<div class="muted" style="font-size:11px">${ops.esc(g)}: ${ops.esc(s)}</div>`).join("") },
+  ], tools);
+
+  ops.table(document.getElementById("users"), [
+    { label: "User", render: (r) => `<span class="mono">${ops.esc(r.username)}</span>` },
+    { label: "Group", key: "group" },
+    { label: "AI events", key: "ai_events" },
+    { label: "Shadow", render: (r) => r.shadow || 0 },
+    { label: "Violations", render: (r) => (r.violations ? `<b style="color:var(--crit)">${r.violations}</b>` : 0) },
+  ], users);
+
+  await loadEvents();
+}
+
+async function loadEvents() {
+  const t = document.getElementById("etype").value;
+  const rows = await ops.api("/api/events?limit=150" + (t ? `&event_type=${t}` : ""));
+  ops.table(document.getElementById("events"), [
+    { label: "Time", render: (r) => `<span class="mono">${ops.esc(r.ts.replace("T", " ").slice(5, 16))}</span>` },
+    { label: "User", render: (r) => `<span class="mono">${ops.esc(r.username)}</span><div class="muted">${ops.esc(r.grp)}</div>` },
+    { label: "Tool", render: (r) => `${ops.esc(r.tool || r.domain)}<div class="muted">${kb(r.bytes_out)}</div>` },
+    { label: "Event", render: (r) => ops.pill(typeLabel[r.event_type] || r.event_type) + `<div class="muted" style="font-size:11px;margin-top:3px">${ops.esc(r.reason)}</div>` },
+  ], rows, "No events");
+}
+
+async function check() {
+  const u = document.getElementById("cu").value, dm = document.getElementById("cd").value;
+  try {
+    const r = await ops.api(`/api/check?user=${encodeURIComponent(u)}&domain=${encodeURIComponent(dm)}`);
+    const cls = { allow: "approved", block: "blocked", review: "review", unknown: "unknown" }[r.decision];
+    document.getElementById("cres").innerHTML = `<div style="display:flex;gap:10px;align-items:center">${ops.pill(cls)} <b>${ops.esc(r.decision.toUpperCase())}</b> <span class="muted">${ops.esc(r.user)} · ${ops.esc(r.group)}</span></div><div class="muted" style="margin-top:6px">${ops.esc(r.reason)}</div>`;
+  } catch (e) { ops.toast("Error: " + e.message); }
+}
+async function setTool(id, status) {
+  try { await ops.api(`/api/tools/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status }) }); ops.toast("Policy updated"); load(); }
+  catch (e) { ops.toast("Error: " + e.message); }
+}
+document.getElementById("etype").addEventListener("change", loadEvents);
+document.getElementById("upload").addEventListener("change", async (ev) => {
+  const f = ev.target.files[0]; if (!f) return;
+  const fd = new FormData(); fd.append("file", f);
+  try { const r = await ops.api("/api/ingest", { method: "POST", body: fd }); ops.toast(`${r.ai_events} AI events from ${r.read} log rows`); load(); }
+  catch (e) { ops.toast("Upload failed: " + e.message); }
+  ev.target.value = "";
+});
+window.onThemeChange = load;
+load().then(check).catch((e) => ops.toast("Failed to load: " + e.message));
+</script>
+</body>
+</html>
